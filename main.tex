@@ -1,0 +1,214 @@
+% !TEX TS-program = pdflatex
+% Documento técnico para replicar "Automatic parking trajectory planning in narrow spaces based on Hybrid A* and NMPC"
+% Autor: (tu nombre)
+\documentclass[11pt,a4paper]{article}
+\usepackage[spanish]{babel}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{siunitx}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue}
+
+\title{Planificación de trayectorias para estacionamiento automático en espacios angostos con Hybrid A* y NMPC}
+\author{Alejandro Gomez-Florez}
+\date{}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\vspace{1em}
+
+\section{Introducción}
+Este documento formula de manera autocontenida un método para planificar trayectorias de estacionamiento automático en espacios reducidos combinando un buscador de trayectoria basada en \emph{Hybrid A*} y una optimización posterior mediante \emph{Control Predictivo No Lineal} (NMPC). El propósito es facilitar una implementación desde cero en cualquier lenguaje, a partir de la base teórica y del algoritmo.
+
+Objetivos concretos:
+\begin{itemize}
+\item Generar una trayectoria inicial factible que respete restricciones no holonómicas y cercanía a obstáculos.
+\item Suavizar perfiles de velocidad y aceleración con un polinomio cúbico por tramos.
+\item Optimizar la trayectoria acoplando longitudinal y lateralmente con NMPC, incorporando restricciones de colisión mediante cajas orientadas (OBB).
+\end{itemize}
+
+\paragraph{Convenciones} Un marco de coordenadas global define la pose del vehículo $(X=(x,y,\theta))$. La velocidad longitudinal es $(v)$, la aceleración $(a)$, y el ángulo de dirección es $(\delta)$. La distancia entre ejes es $(L)$.
+
+\section{Modelo cinemático}
+En maniobras de estacionamiento a baja velocidad, el vehículo se modela con la cinemática de bicicleta:
+\begin{equation}
+\label{eq:kin}
+\dot{x} = v\cos\theta,\qquad \dot{y} = v\sin\theta,\qquad \dot{\theta} = \frac{v}{L}\tan\delta,\qquad \dot v = a.
+\end{equation}
+Para integración explícita con paso $(\mathrm{d}t)$:
+\begin{equation}
+\label{eq:disc}
+\begin{bmatrix}x_{k+1}\\ y_{k+1}\\ \theta_{k+1}\\ v_{k+1}\end{bmatrix}=
+\begin{bmatrix}x_k\\ y_k\\ \theta_k\\ v_k\end{bmatrix} + \mathrm{d}t\,\begin{bmatrix}
+v_k\cos\theta_k\\ v_k\sin\theta_k\\ \tfrac{v_k}{L}\tan\delta_k\\ a_k\end{bmatrix}.
+\end{equation}
+
+\section{Planificación gruesa con Hybrid A*}
+\subsection{Estados, discretización y sucesores}
+El espacio continuo $((x,y,\theta))$ se indexa en una grilla 3D: $(x,y)$ por resolución $(r_{xy})$ y el encabezamiento por resolución $(r_{\theta})$. Para cada nodo padre se generan hijos avanzando una distancia fija $(d_{\text{step}})$ con un conjunto discretizado de órdenes de dirección $(\delta\in\{\delta^{(1)},\dots,\delta^{(M)}\})$ y con avance hacia adelante o en reversa. Para evitar colisiones tempranas, se descartan nodos cuyo contorno rectangular del vehículo interseca algún obstáculo durante la propagación.
+
+\subsection{Función de costo acumulado}
+Sea $(g_{\text{pre}})$ el costo acumulado del padre. Para el hijo:
+\begin{align}
+\label{eq:g}
+g &= g_{\text{pre}} + c_1 + c_2 + c_3,\\
+c_1 &= \omega_1\, d_{\text{step}} \quad \text{(longitud recorrida)},\\
+c_2 &= \omega_2\,|\Delta\delta| \quad \text{(variación de ángulo de rueda)},\\
+c_3 &= \omega_3\, \max_i f(d_i) \quad \text{(proximidad a obstáculos)}.
+\end{align}
+La penalización por proximidad usa
+\begin{equation}
+\label{eq:f}
+f(d) = \begin{cases}
+0, & d\ge d_0,\\[2pt]
+\dfrac{\varepsilon}{\varepsilon + d}, & d<d_0.
+\end{cases}
+\end{equation}
+con umbral $(d_0)$ y atenuación $(\varepsilon)$.
+
+\subsection{Heurística}
+Se usa una heurística admisible como
+\begin{equation}
+h = \max\{h_1, h_2\},
+\end{equation}
+donde $(h_1)$ es la longitud de una curva de Reed–Shepp entre nodo y meta, y $(h_2)$ es la distancia geodésica de mapa (Dijkstra) ignorando no holonomía.
+
+\subsection{Criterio de terminación}
+El buscador termina al alcanzar una celda que contenga la meta con tolerancias $(r_{xy})$ y $(r_{\theta})$. El resultado es una secuencia de poses continuas que respeta el giro máximo por paso, aunque con curvatura generalmente a trozos.
+
+\section{Plan de velocidad con polinomio cúbico}
+Dada la trayectoria a lo largo de una abscisa curvilínea $(s)$, cada segmento entre cambios de sentido se parametriza en tiempo $(t\in[0,t_f])$ con
+\begin{equation}
+\label{eq:cubic}
+s(t)=bt^3+ct^2+dt+e,\quad v(t)=\dot s(t)=3bt^2+2ct+d,\quad a(t)=\ddot s(t)=6bt+2c.
+\end{equation}
+Sujeto a restricciones de contorno típicas por segmento:
+\begin{equation}
+\label{eq:cubic_bc}
+s(0)=0,\quad v(0)=0,\quad s(t_f)=S,\quad v(t_f)=0,\quad v(t_{v_{\max}})=v_{\max},\quad a(t_{v_{\max}})=0.
+\end{equation}
+Esto fija $(b,c,d,e)$ y provee conjeturas iniciales $((v_k,a_k))$ para la optimización.
+
+\section{Optimización con NMPC}
+Sea la secuencia de decisión
+$(\mathcal{V}=\{x_k,y_k,\theta_k,v_k,\delta_k,a_k\}_{k=0}^T)$, discretizada con paso $(\mathrm{d}t)$.
+
+\subsection{Función objetivo}
+\begin{equation}
+\label{eq:J}
+\min_{\mathcal{V}}\ J = J_1+J_2+J_3+J_4,
+\end{equation}
+con
+\begin{align}
+J_1 &= w_1\sum_{k=0}^{T} (x_k^2+y_k^2) \quad \text{(ocupación del espacio de estacionamiento)},\\
+J_2 &= \sum_{k=0}^{T-1} (w_{21} a_k^2 + w_{22} \delta_k^2) \quad \text{(esfuerzo de control)},\\
+J_3 &= \sum_{k=0}^{T-1} \big( w_{31}(a_{k+1}-a_k)^2 + w_{32}(\delta_{k+1}-\delta_k)^2 \big) \quad \text{(suavidad de control)},\\
+J_4 &= w_4\sum_{k=0}^{T} |v_k|\,\mathrm{d}t \quad \text{(longitud temporalizada de trayectoria)}.
+\end{align}
+
+\subsection{Restricciones}
+\paragraph{Dinámica} para todo $(k=0,\dots,T-1)$, la ecuación discretizada \eqref{eq:disc}.
+
+\paragraph{Límites de actuadores y velocidad}
+\begin{equation}
+\label{eq:bounds}
+|v_k|\le v_{\max},\quad |\delta_k|\le \delta_{\max},\quad |a_k|\le a_{\max}.
+\end{equation}
+
+\paragraph{Condiciones de contorno}
+\begin{equation}
+\label{eq:bc}
+(x_0,y_0,\theta_0,v_0)=(x_{\text{ini}},y_{\text{ini}},\theta_{\text{ini}},v_{\text{ini}}),\quad (x_T,y_T,\theta_T,v_T)=(x_{\text{fin}},y_{\text{fin}},v_{\text{fin}}).
+\end{equation}
+
+\paragraph{No colisión con obstáculos via OBB}
+Cada entidad (vehículo u obstáculo) se aproxima con una caja orientada de semiejes $(L_{\text{half}})$ y $(W_{\text{half}})$ en su propio marco. El test de no colisión se impone como desigualdades de punto-fuera-de-rectángulo. Si un punto $((x,y))$ en el marco de la caja satisface
+\begin{equation}
+\label{eq:obb_point}
+(|x|-L_{\text{half}}) + (|y|-W_{\text{half}}) + \big||x|-L_{\text{half}}\big| + \big||y|-W_{\text{half}}\big| > d_{\text{safe}},
+\end{equation}
+entonces está fuera con margen $(d_{\text{safe}})$. Para cada estado $(k)$ y cada obstáculo, se proyectan las esquinas de un rectángulo en el marco del otro mediante una rototraslación. Sea la pose del vehículo $((x_k,y_k,\theta_k))$ y la pose del obstáculo $((x^o,y^o,\theta^o))$. La proyección de un punto del obstáculo en el marco del vehículo usa
+\begin{equation}
+\label{eq:proj}
+\begin{bmatrix}x^{o\to v}\\ y^{o\to v}\end{bmatrix} = \begin{bmatrix}\cos\theta_k & -\sin\theta_k\\ \sin\theta_k & \cos\theta_k\end{bmatrix}\begin{bmatrix}x^o-x_k\\ y^o-y_k\end{bmatrix},\qquad \theta^{o\to v}=\theta^o-\theta_k.
+\end{equation}
+Se imponen las ocho desigualdades correspondientes a esquinas cruzadas vehículo–obstáculo por cada par en cada paso temporal.
+
+\subsection{Problema final}
+En resumen, el NMPC resuelve
+\begin{align}
+\min_{\mathcal{V}}\ J\quad \text{s.a. } &\ \eqref{eq:disc},\ \eqref{eq:bounds},\ \eqref{eq:bc},\ \eqref{eq:obb_point} \text{ para todos los pasos y obstáculos.}
+\end{align}
+
+\section{Algoritmo completo}
+\subsection{Parámetros de entrada}
+\begin{itemize}
+\item Resoluciones de grilla: $(r_{xy}, r_{\theta})$. Paso de expansión $(d_{\text{step}})$. Conjunto de giros discretos $\{\delta^{(m)}\}_{m=1}^M$.
+\item Pesos $(\omega_1,\omega_2,\omega_3)$ y umbrales $(d_0,\varepsilon)$ del buscador.
+\item Pesos del costo NMPC $(w_1,w_{21},w_{22},w_{31},w_{32},w_4)$. Límites $(v_{\max},\delta_{\max},a_{\max})$.
+\item Geometría: $(L, L_{\text{half}}, W_{\text{half}})$. Inflación de obstáculos $(d_{\text{safe}})$.
+\end{itemize}
+
+\subsection{Pseudocódigo}
+\noindent\textbf{Entrada:} mapa con obstáculos OBB, poses inicio y fin, parámetros de arriba.\
+\textbf{Salida:} secuencia suave de estados y controles $(\mathcal{V})$.
+
+\begin{enumerate}
+\item \textbf{Búsqueda Hybrid A*} (posible búsqueda inversa desde la meta):
+\begin{enumerate}
+\item Inicializar cola de prioridad con nodo inicial, costos $(g=0)$, heurística $(h)$.
+\item Extraer el nodo con menor $(f=g+h)$. Si está en la celda de la meta, reconstruir camino y salir.
+\item Generar hijos con avance $(\pm d_{\text{step}})$ y cada $(\delta^{(m)})$. Descartar si colisiona.
+\item Calcular costo acumulado con \eqref{eq:g}–\eqref{eq:f} y heurística $(h)$. Insertar en la cola si mejora.
+\item Repetir mientras la cola no esté vacía.
+\end{enumerate}
+\item \textbf{Densificación e inicialización temporal}:
+\begin{enumerate}
+\item Interpolar linealmente la secuencia de poses para obtener una malla temporal uniforme.
+\item Particionar por segmentos de avance y retroceso. Para cada segmento, resolver \eqref{eq:cubic}–\eqref{eq:cubic_bc} para $(b,c,d,e)$ y asignar $(v_k,a_k)$ iniciales.
+\end{enumerate}
+\item \textbf{Optimización NMPC}:
+\begin{enumerate}
+\item Formular $(J)$ en \eqref{eq:J} y restricciones \eqref{eq:disc}, \eqref{eq:bounds}, \eqref{eq:bc}, \eqref{eq:obb_point}.
+\item Resolver con un método de optimización no lineal con restricciones (por ejemplo, IPOPT o equivalente). Usar como inicialización las variables temporizadas del paso anterior.
+\end{enumerate}
+\item \textbf{Salida}: trayectoria y perfiles $\{x_k,y_k,\theta_k,v_k,\delta_k,a_k\}$.
+\end{enumerate}
+
+\section{Notas de implementación}
+\begin{itemize}
+\item \textbf{Colisiones OBB}. Para cada tiempo, proyectar esquinas de vehículo y obstáculos cruzadamente. Es eficiente precomputar esquinas y rotaciones.
+\item \textbf{Reversa}. Para mejorar el éxito en espacios angostos, ejecutar búsqueda inversa desde la meta o permitir cambios de marcha explícitos en el grafo de estados.
+\item \textbf{Sintonía}. Aumentar $(M)$, reducir $(r_{xy})$ y $(d_{\text{step}})$ mejora éxito, a costa de tiempo de cómputo. $(w_4)$ controla longitud; $(w_{31},w_{32})$ suavidad de control.
+\item \textbf{Seguimiento}. El NMPC produce una trayectoria suave que puede seguirse con un MPC local o un controlador cinemático con $(\delta)$ y $(a)$.
+\end{itemize}
+
+\section{Parámetros de ejemplo}
+Los siguientes valores son razonables para un sedán grande y un escenario de \SI{8}{m} por \SI{3.5}{m}:
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Distancia entre ejes $(L)$ & \SI{3.31}{m}\\
+Largo y ancho del vehículo & \SI{6.00}{m}, \SI{2.18}{m}\\
+$(\delta_{\max})$ & \SI{0.442}{rad}\\
+$(v_{\max})$ & \SI{1.0}{m/s}\\
+Resolución grilla $(r_{xy})$, $(r_{\theta})$ & \SI{0.2}{m}, \SI{0.1}{rad}\\
+Hijos por expansión & $(M=14)$ (7 giros en avance y 7 en reversa)\\
+Inflación de obstáculos $(d_{\text{safe}})$ & \SI{0.1}{m}\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Extensiones y limitaciones}
+\begin{itemize}
+\item El esquema asume obstáculos estáticos. Para obstáculos dinámicos se requiere predicción y replanteo en línea.
+\item La precisión depende de la percepción; errores en OBB pueden provocar falsos positivos o negativos de colisión.
+\end{itemize}
+
+\end{document}
